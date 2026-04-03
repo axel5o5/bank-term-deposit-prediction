@@ -1,0 +1,445 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{float}
+\usepackage{parskip}
+\usepackage{microtype}
+
+\graphicspath{{figures/}}
+
+\title{\textbf{Assignment 2: From Trees to Neural Networks}\\
+\large Gradient Boosted Decision Trees vs.\ Multi-Layer Perceptrons\\
+on the Bank Marketing Dataset}
+\author{}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+% -------------------------------------------------------
+\section{Introduction}
+% -------------------------------------------------------
+
+The goal of this assignment is to compare two fundamentally different modeling
+paradigms, Gradient Boosted Decision Trees (GBDT) and Multi-Layer Perceptrons
+(MLP), on a binary classification task.
+
+We use the \textbf{Bank Marketing dataset} (UCI Repository), which contains
+demographic and campaign-related features for bank clients. The target variable
+indicates whether a client subscribed to a term deposit (\texttt{yes}/\allowbreak\texttt{no}).
+The dataset contains 41,188 instances and 20 raw features, expanding to 34
+features after engineering and encoding. There is a notable class imbalance:
+approximately 88.7\% negative and 11.3\% positive examples. Because of this
+imbalance, accuracy alone is a misleading metric; we use AUC-PR and F1-score
+as the primary evaluation criteria throughout. Figure~\ref{fig:eda} gives an
+overview of the class distribution and two key feature distributions.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\linewidth]{eda_overview.png}
+    \caption{Dataset overview: class distribution, age, and campaign contacts (clipped).}
+    \label{fig:eda}
+\end{figure}
+
+% -------------------------------------------------------
+\section{Methods}
+% -------------------------------------------------------
+
+\subsection{Data Preparation}
+
+All preprocessing was fit exclusively on the training set and then applied to
+validation and test sets, ensuring no data leakage.
+
+\textbf{Dropping \texttt{duration}.}
+The \texttt{duration} column (call length in seconds) was dropped entirely.
+The dataset documentation explicitly warns that this feature leaks the target:
+if \texttt{duration=0} then \texttt{y="no"} by definition, and the value is
+only known \emph{after} the call, making it unusable in a realistic predictive
+model.
+
+\textbf{Missing values.}
+The dataset encodes missing values as the string \texttt{"unknown"}. Treatment
+varied by column depending on the proportion of unknowns:
+
+\begin{table}[H]
+\centering
+\caption{Missing value treatment per column}
+\label{tab:missing}
+\begin{tabular}{llrl}
+\toprule
+\textbf{Column} & \textbf{Treatment} & \textbf{Unknown \%} & \textbf{Reason} \\
+\midrule
+\texttt{job}       & Mode imputation  & 0.8\%  & Negligible proportion \\
+\texttt{marital}   & Mode imputation  & 0.2\%  & Negligible proportion \\
+\texttt{education} & Mode imputation  & 4.2\%  & Below 5\% threshold \\
+\texttt{housing}   & Mode imputation  & 2.4\%  & Below 5\% threshold \\
+\texttt{loan}      & Mode imputation  & 2.4\%  & Below 5\% threshold \\
+\texttt{default}   & Kept as category & 20.9\% & Too large to impute reliably; \\
+                   &                  &        & ``unknown'' may carry predictive \\
+                   &                  &        & signal (e.g., client refused to disclose) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Feature engineering.}
+Two features were constructed from existing columns:
+\begin{itemize}
+    \item \texttt{prev\_contacted}: binary flag derived from \texttt{pdays}.
+          The value 999 is a sentinel meaning ``never contacted''; mixing it with
+          real day counts as a numeric value is misleading. A binary flag is more
+          interpretable and prevents the model from learning a spurious numeric
+          relationship.
+    \item \texttt{campaign\_clipped}: \texttt{campaign} (number of contacts in
+          current campaign) clipped at 10. The raw distribution has a long right
+          tail (up to 56 contacts); these extremes are likely noise, and clipping
+          reduces their leverage without discarding any rows.
+\end{itemize}
+
+\textbf{Encoding.}
+Encoding strategy was chosen based on whether a natural ordering exists:
+
+\begin{table}[H]
+\centering
+\caption{Categorical encoding strategy}
+\label{tab:encoding}
+\begin{tabular}{lll}
+\toprule
+\textbf{Column(s)} & \textbf{Encoding} & \textbf{Reason} \\
+\midrule
+\texttt{education}                              & Ordinal & Clear ordering (illiterate $\to$ university degree) \\
+\texttt{month}, \texttt{day\_of\_week}          & Ordinal & Calendar ordering is meaningful \\
+\texttt{default}, \texttt{housing},             & Label   & Low-cardinality binary/ternary; \\
+\texttt{loan}, \texttt{contact}                 &         & no meaningful ordering beyond identity \\
+\texttt{job}, \texttt{marital}, \texttt{poutcome} & One-hot & Nominal; OHE avoids implying \\
+                                                &         & false ordinal relationships \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Train / validation / test split.}
+A stratified 70/15/15 split was used to preserve the 11.3\% positive class
+rate across all three sets. Stratification is critical here; a random split
+could produce meaningfully different positive rates by chance given the
+imbalance. The resulting set sizes are 28,831 / 6,178 / 6,179 rows.
+
+\textbf{Feature scaling.}
+A \texttt{StandardScaler} was fit on the training set only and applied to all
+three splits. Scaling was applied only to numeric columns; boolean and one-hot
+columns are already in the same $[0, 1]$ range and were left unchanged.
+
+Scaling is necessary for MLP but not for GBDT. Tree-based models split on
+rank-order thresholds: standardization is a monotonic transformation that
+preserves rank, so it has zero effect on tree splits. Neural networks use
+gradient descent; without scaling, features with large numeric ranges (e.g.,
+\texttt{nr.employed} $\approx 5000$ vs.\ \texttt{age} $\in [18, 95]$) produce
+highly uneven gradient magnitudes, causing slow or unstable convergence.
+Standardizing to mean $= 0$, std $= 1$ ensures balanced gradient updates
+across all features.
+
+\subsection{Gradient Boosted Decision Trees (GBDT)}
+
+We trained an \texttt{XGBClassifier} from the \texttt{xgboost} library.
+The class imbalance was addressed by setting \texttt{scale\_pos\_weight} to
+the ratio of negative to positive training examples ($\approx 7.88$), which
+up-weights minority-class errors during training.
+
+Training proceeded in two stages. First, a \textbf{learning rate sweep}
+compared three values (0.01, 0.1, 0.3) with \texttt{n\_estimators=1000} and
+\texttt{early\_stopping\_rounds=50}, using the validation set as the eval set.
+This identified the effect of learning rate on convergence speed and
+generalisation before any other tuning.
+
+Second, \texttt{RandomizedSearchCV} (30 iterations, 3-fold CV, scoring on
+AUC-PR) was run with \texttt{learning\_rate} fixed to the best value from
+the sweep and \texttt{n\_estimators=300}, searching over:
+
+\begin{itemize}
+    \item \texttt{max\_depth}: integers in $[3, 9]$
+    \item \texttt{subsample}, \texttt{colsample\_bytree}: uniform in $[0.5, 1.0]$
+    \item \texttt{reg\_alpha}: uniform in $[0, 1]$;
+          \texttt{reg\_lambda}: uniform in $[0.5, 2.5]$
+    \item \texttt{min\_child\_weight}: integers in $[1, 10]$
+\end{itemize}
+
+Note that early stopping cannot be used inside CV folds (no \texttt{eval\_set}
+is available), so \texttt{n\_estimators} was fixed conservatively during search.
+The best parameters were then used to refit a final model with
+\texttt{n\_estimators=1000} and \texttt{early\_stopping\_rounds=50} on the
+held-out validation set.
+
+\subsection{Multi-Layer Perceptron (MLP)}
+
+We trained an \texttt{MLPClassifier} from scikit-learn using scaled features.
+All MLP training used \texttt{early\_stopping=True} with a 10\% internal
+validation fraction and \texttt{n\_iter\_no\_change=20}.
+
+Training proceeded in two stages. First, three sequential sweeps were run to
+visualise the effect of individual hyperparameters: architecture
+(\texttt{(64,)}, \texttt{(128,~64)}, \texttt{(256,~128,~64)}) with fixed
+\texttt{relu} and \texttt{lr=0.001}; then activation (\texttt{relu} vs.\
+\texttt{tanh}) on the best architecture; then learning rate
+($\{0.001,\ 0.01,\ 0.1\}$) on the best architecture and activation.
+
+Second, a joint \texttt{RandomizedSearchCV} (20 iterations, 3-fold CV, scoring
+on AUC-PR) searched over all four hyperparameters simultaneously:
+
+\begin{itemize}
+    \item \texttt{hidden\_layer\_sizes}: \texttt{(64,)}, \texttt{(128,)},
+          \texttt{(128,~64)}, \texttt{(256,~128)}, \texttt{(256,~128,~64)}
+    \item \texttt{activation}: \texttt{relu}, \texttt{tanh}
+    \item \texttt{learning\_rate\_init}:
+          $\{0.0005,\ 0.001,\ 0.005,\ 0.01,\ 0.05,\ 0.1\}$
+    \item \texttt{alpha} (L2 regularisation):
+          $\{10^{-5},\ 10^{-4},\ 10^{-3},\ 10^{-2}\}$
+\end{itemize}
+
+The best parameters from the search were used to train the final model with
+\texttt{max\_iter=1000}. Training loss was monitored via \texttt{loss\_curve\_}.
+
+% -------------------------------------------------------
+\section{Results}
+% -------------------------------------------------------
+
+\subsection{GBDT Training Dynamics}
+
+\textbf{Learning rate sweep.}
+Three learning rates (0.01, 0.1, 0.3) were compared with up to 1000 estimators
+and early stopping at 50 rounds without improvement
+(Table~\ref{tab:gbdt_lr_sweep}). Lower learning rates consistently produced
+higher validation AUC-PR. Notably, at $\text{lr}=0.01$ early stopping never
+triggered: the model was still improving at 1000 trees, suggesting that
+given more estimators it could improve further. This is a known trade-off:
+smaller steps require more trees but tend to generalise better.
+
+\begin{table}[H]
+\centering
+\caption{GBDT learning rate sweep (validation AUC-PR)}
+\label{tab:gbdt_lr_sweep}
+\begin{tabular}{lrr}
+\toprule
+\textbf{Learning rate} & \textbf{Best iteration} & \textbf{Val AUC-PR} \\
+\midrule
+0.01 & 999 (not stopped) & 0.4916 \\
+0.1  & 645               & 0.4466 \\
+0.3  & 269               & 0.4210 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Figure~\ref{fig:gbdt_lr} shows the validation AUC-PR by learning rate, and
+Figure~\ref{fig:gbdt_loss} shows the training vs.\ validation log-loss curve
+for $\text{lr}=0.1$.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[b]{0.48\linewidth}
+        \includegraphics[width=\linewidth]{gbdt_lr_comparison.png}
+        \caption{Val AUC-PR by learning rate}
+        \label{fig:gbdt_lr}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.48\linewidth}
+        \includegraphics[width=\linewidth]{gbdt_loss_lr0.1.png}
+        \caption{Train vs.\ val loss (lr=0.1)}
+        \label{fig:gbdt_loss}
+    \end{subfigure}
+    \caption{GBDT training dynamics.}
+\end{figure}
+
+\textbf{Hyperparameter tuning.}
+\texttt{RandomizedSearchCV} (30 iterations, 3-fold CV, scored on AUC-PR)
+identified the best configuration: depth 3, subsample 0.98,
+column subsample 0.58, min child weight 4, L1 regularisation 0.36, L2 2.44.
+The best cross-validated AUC-PR was 0.4546. The final model was then refit
+with early stopping on the held-out validation set (50 rounds patience).
+
+Figure~\ref{fig:feature_importance} shows the top features by importance.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.7\linewidth]{gbdt_feature_importance.png}
+    \caption{XGBoost feature importance (tuned model).}
+    \label{fig:feature_importance}
+\end{figure}
+
+\subsection{MLP Training Dynamics}
+
+Sweeps were performed sequentially: architecture first, then activation
+function on the best architecture, then learning rate.
+
+\textbf{Architecture sweep} (relu, lr=0.001): \texttt{(128,~64)} achieved the
+highest validation AUC-PR (0.4642), marginally outperforming both shallower
+\texttt{(64,)} (0.4562) and deeper \texttt{(256,~128,~64)} (0.4617)
+architectures. All models converged in under 50 iterations due to early
+stopping (\texttt{n\_iter\_no\_change=20}).
+
+\textbf{Activation sweep} (\texttt{(128,~64)}, lr=0.001): \texttt{tanh}
+slightly outperformed \texttt{relu} (0.4672 vs.\ 0.4642).
+
+\textbf{Learning rate sweep} (\texttt{(128,~64)}, tanh): lr=0.001 was best
+(0.4672); lr=0.1 degraded significantly (0.4276), consistent with the
+instability of large learning rates in gradient descent.
+
+The final MLP used architecture \texttt{(128,~64)}, \texttt{tanh} activation,
+and learning rate 0.001, converging in 46 iterations.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[b]{0.32\linewidth}
+        \includegraphics[width=\linewidth]{mlp_arch_comparison.png}
+        \caption{Val AUC-PR by architecture}
+        \label{fig:mlp_arch}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.32\linewidth}
+        \includegraphics[width=\linewidth]{mlp_lr_comparison.png}
+        \caption{Val AUC-PR by learning rate}
+        \label{fig:mlp_lr}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.32\linewidth}
+        \includegraphics[width=\linewidth]{mlp_loss_arch_128_64.png}
+        \caption{Training loss curve (best config)}
+        \label{fig:mlp_loss}
+    \end{subfigure}
+    \caption{MLP training dynamics. Note: \texttt{sklearn}'s \texttt{loss\_curve\_}
+    records training loss only; validation loss is not available from this attribute.
+    Early stopping is driven internally by a 10\% holdout from the training set.}
+\end{figure}
+
+% -------------------------------------------------------
+\section{GBDT vs.\ MLP Comparison}
+% -------------------------------------------------------
+
+Table~\ref{tab:comparison} summarizes the performance of both models on the
+held-out test set, and Figure~\ref{fig:compare} shows the PR curves and
+metric bar chart side-by-side.
+
+\begin{table}[H]
+\centering
+\caption{Test set performance: GBDT vs.\ MLP}
+\label{tab:comparison}
+\begin{tabular}{lrrrrrr}
+\toprule
+\textbf{Model} & \textbf{Accuracy} & \textbf{Precision} & \textbf{Recall} & \textbf{F1} & \textbf{AUC-PR} & \textbf{ROC-AUC} \\
+\midrule
+GBDT (XGBoost) & 0.8385 & 0.3768 & 0.6638 & 0.4807 & 0.4590 & 0.7957 \\
+MLP            & 0.8997 & 0.6407 & 0.2486 & 0.3582 & 0.4661 & 0.7884 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Training time: GBDT took \textbf{1.51 s}, MLP took \textbf{2.79 s}.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[b]{0.48\linewidth}
+        \includegraphics[width=\linewidth]{compare_pr_curves.png}
+        \caption{Precision-Recall curves}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.48\linewidth}
+        \includegraphics[width=\linewidth]{compare_metrics.png}
+        \caption{Metric comparison}
+    \end{subfigure}
+    \caption{GBDT vs.\ MLP on the test set.}
+    \label{fig:compare}
+\end{figure}
+
+\textbf{When to prefer GBDT over MLP.}
+GBDT is generally preferable for tabular data with mixed types, especially
+when the dataset is small-to-medium in size. It requires less preprocessing
+(no scaling needed), handles missing values natively in some implementations,
+and produces interpretable feature importance scores. It also tends to be
+faster to train and tune on CPU.
+
+\textbf{When to prefer MLP over GBDT.}
+MLPs can, in principle, learn more complex representations given enough data
+and computational resources. They also generalize better when there are
+high-dimensional dense inputs (e.g., embeddings). On structured tabular data like this, GBDT often has an advantage, though our results show the two models are closely matched on AUC-PR.
+
+\textbf{Interpretability.}
+GBDT provides feature importances (gain, cover, frequency) that give direct
+insight into which features drive predictions. MLP is a black box: while
+post-hoc methods like SHAP can be applied, there is no built-in analogue to
+feature importance.
+
+\textbf{Categorical features and missing values.}
+XGBoost handles missing values natively by learning the optimal default
+direction at each split. MLPs require explicit imputation and encoding.
+Both models require encoding of categorical variables; however, tree models
+are invariant to the scale of encoded values, whereas MLPs are not.
+
+\textbf{Hyperparameter sensitivity.}
+MLPs are more sensitive to hyperparameter choices, particularly learning rate
+and network architecture. A poorly chosen learning rate can cause divergence
+or extremely slow convergence. GBDT is more forgiving: with early stopping,
+overfitting from too many estimators is largely mitigated.
+
+% -------------------------------------------------------
+\section{Discussion}
+% -------------------------------------------------------
+
+The two models made fundamentally different trade-offs on this imbalanced
+dataset. GBDT, aided by \texttt{scale\_pos\_weight}, prioritised recall,
+correctly identifying 66\% of subscribers at the cost of low precision (38\%).
+MLP, with no class weighting, defaulted to predicting negatives more
+aggressively: precision was high (64\%) but recall collapsed to 25\%, meaning
+it missed three quarters of actual subscribers. Despite this difference in
+threshold behaviour, the two models are essentially tied on AUC-PR (0.459 vs.\
+0.466) and ROC-AUC (0.796 vs.\ 0.788), indicating similar \emph{ranking}
+ability; the divergence is in how the decision threshold was applied.
+
+MLP's higher reported accuracy (0.900 vs.\ 0.839) is misleading here: on an
+88/12 class split, a model that predicts ``no'' for everything would achieve
+88\% accuracy. MLP's strategy of conservative positive predictions inflates
+accuracy without improving usefulness.
+
+\textbf{Bias-variance trade-off.}
+GBDT with a low learning rate (0.01) did not trigger early stopping even at
+1000 trees, suggesting the model was still benefiting from additional
+estimators, which points to high bias rather than overfitting at this depth
+(\texttt{max\_depth=3}). The tuned model settled on shallow trees with strong
+regularisation (\texttt{reg\_lambda=2.44}), which is consistent with the
+well-known finding that boosting generalises best with many weak learners
+rather than few deep ones.
+
+The MLP converged in only 26--46 iterations across all configurations, which
+is very fast. This likely reflects a combination of early stopping being
+triggered quickly and the relatively low dimensionality of the input (34
+features). Adding class weighting or tuning the decision threshold on the validation set
+would likely close the gap between the two models on recall-oriented metrics.
+
+\textbf{Limitations.}
+The dataset is class-imbalanced (11.3\% positive class).
+GBDT used \texttt{scale\_pos\_weight} to address this; MLP did not use
+\texttt{class\_weight}, which disadvantaged it on recall-oriented metrics.
+Applying a threshold sweep on the validation set (instead of using the
+default 0.5 cut-off) would likely close the F1 gap between the two models.
+
+% -------------------------------------------------------
+\section{AI Tool Disclosure}
+% -------------------------------------------------------
+
+I used Claude (Anthropic) as an AI assistant throughout this assignment.
+During data preparation it helped me think through preprocessing decisions:
+which columns to impute, how to handle the \texttt{duration} leak, and which
+encoding strategy made sense for each variable. For implementation, I described
+the functionality I wanted (e.g.\ the learning rate sweep, the sequential MLP
+sweeps) and used the AI to help write the code, which I then ran, reviewed, and
+adjusted. I also had it set up the \LaTeX{} report structure and help write each
+section from outlines and notes I provided.
+
+The overall methodology was mine: I chose the dataset, designed the experimental
+steps, and decided what to analyse and compare. I worked through the assignment
+step by step, using the AI as a tool to implement and articulate ideas faster
+than I could alone. The decisions, interpretations, and conclusions are my own.
+
+\end{document}

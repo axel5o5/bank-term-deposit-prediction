@@ -1,0 +1,31 @@
+.DS_Store
+
+
+# Assignment docs
+assignment/
+
+# Report build artifacts
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc
+report/*.pdf
+*.log
+
+# Data (raw + processed)
+bank/
+bank-additional/
+data/
+processed/
+
+# Notes
+notes/
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+*.egg-info/
+.env
+venv/
+.venv/
